@@ -467,13 +467,13 @@ jobs:
           echo "Manager signature: size=${SIG_SIZE} sha256=${SIG_HASH}"
           grep -n -E "KSU_EXPECTED_SIZE :=|KSU_EXPECTED_HASH :=|-DKSU_VERSION=|KSU_VERSION_FULL :=" "$KB" || true
 
-      - name: add nomount
-        if: inputs.nomount == 'true'
-        uses: ./.github/actions/nomount
-
       - name: Add SUSFS
         if: inputs.susfs == 'true'
         uses: ./.github/actions/susfs-patches
+
+      - name: add nomount
+        if: inputs.nomount == 'true'
+        uses: ./.github/actions/nomount
 
       - name: Add BBG
         if: inputs.bbg == 'true'

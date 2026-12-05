@@ -10,6 +10,14 @@ on:
       root_provider:
         required: true
         type: string
+      susfs_version:
+        required: false
+        type: string
+        default: v2.4.0
+      nomount_ref:
+        required: false
+        type: string
+        default: latest
       susfs:
         required: true
         type: string
@@ -67,9 +75,9 @@ jobs:
           else:
               branches = [target_in]
 
-          if root_in == "both":
-              roots = ["sukisu-nova", "bakasu", "finasu"]
-          elif root_in in ("sukisu-nova", "bakasu", "finasu", "clean"):
+          if root_in in ("all", "both"):
+              roots = ["ksun", "sukisu-nova", "bakasu", "finasu"]
+          elif root_in in ("ksun", "sukisu-nova", "bakasu", "finasu", "clean"):
               roots = [root_in]
           else:
               roots = ["bakasu"]
@@ -79,6 +87,7 @@ jobs:
                   "branch": branch,
                   "build_type": "Bazel",
                   "root_provider": root,
+                  "ksun": "true" if root == "ksun" else "false",
                   "sukisu_nova": "true" if root == "sukisu-nova" else "false",
                   "bakasu": "true" if root == "bakasu" else "false",
                   "finasu": "true" if root == "finasu" else "false",
@@ -105,13 +114,16 @@ jobs:
       branch: ${{ matrix.branch }}
       build_type: ${{ matrix.build_type }}
       root_provider: ${{ matrix.root_provider }}
+      ksun: ${{ matrix.ksun }}
       sukisu_nova: ${{ matrix.sukisu_nova }}
       bakasu: ${{ matrix.bakasu }}
       finasu: ${{ matrix.finasu }}
       susfs: ${{ inputs.susfs }}
+      susfs_version: ${{ inputs.susfs_version }}
       bbg: ${{ inputs.bbg }}
       unicodefix: ${{ inputs.unicodefix }}
       nomount: ${{ inputs.nomount }}
+      nomount_ref: ${{ inputs.nomount_ref }}
       droidspace: ${{ inputs.droidspace }}
       ntsync: ${{ inputs.ntsync }}
       bbrv3: ${{ inputs.bbrv3 }}

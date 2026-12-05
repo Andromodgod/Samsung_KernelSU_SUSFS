@@ -34,6 +34,7 @@ runs:
           # 2. Resolve SukiSU-Nova/BakaSU/FinaSU/KernelSU commit count and replace broken UAPI symlinks with real headers
           KSU_REPO=""
           for repo in \
+            "$GITHUB_WORKSPACE/KernelSU-Next" \
             "$GITHUB_WORKSPACE/SukiSU-Nova" \
             "$GITHUB_WORKSPACE/FinaSU" \
             "$KERNEL_DIR/SukiSU-Nova" \

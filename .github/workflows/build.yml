@@ -39,6 +39,18 @@ on:
         required: false
         type: string
         default: "false"
+      ksun:
+        required: false
+        type: string
+        default: "false"
+      susfs_version:
+        required: false
+        type: string
+        default: v2.4.0
+      nomount_ref:
+        required: false
+        type: string
+        default: latest
       droidspace:
         required: true
         type: string
@@ -80,7 +92,9 @@ jobs:
           BRANCH=${{ inputs.branch }}
           ROOT_PROVIDER=${{ inputs.root_provider }}
           if [ -z "$ROOT_PROVIDER" ]; then
-            if [[ "${{ inputs.sukisu_nova }}" == "true" ]]; then
+            if [[ "${{ inputs.ksun }}" == "true" ]]; then
+              ROOT_PROVIDER="ksun"
+            elif [[ "${{ inputs.sukisu_nova }}" == "true" ]]; then
               ROOT_PROVIDER="sukisu-nova"
             elif [[ "${{ inputs.finasu }}" == "true" ]]; then
               ROOT_PROVIDER="finasu"
@@ -215,15 +229,22 @@ jobs:
         env:
           GIT_TERMINAL_PROMPT: "0"
           GCM_INTERACTIVE: "never"
+          GH_TOKEN: ${{ github.token }}
+          SUSFS: ${{ inputs.susfs }}
         run: |
           set -euo pipefail
           KERNEL_ROOT="${COMMON:-$GITHUB_WORKSPACE/$CONFIG/kernel_platform/common}"
           echo "KERNEL_ROOT=$KERNEL_ROOT" >> $GITHUB_ENV
 
+          # main leaves SUSFS to a separate module: it has no KSU_SUSFS options and
+          # handles no SUSFS commands. builtin is the branch with in-kernel SUSFS.
+          if [ "$SUSFS" = true ]; then SUKISU_BRANCH=builtin; else SUKISU_BRANCH=main; fi
+
           mkdir -p "$KERNEL_ROOT"
           cd "$KERNEL_ROOT"
-          rm -rf drivers/kernelsu KernelSU BakaSU FinaSU SukiSU-Nova "$GITHUB_WORKSPACE/SukiSU-Nova"
-          git -c core.askPass=true clone --depth=1 --single-branch https://github.com/SukiSU-Nova/SukiSU-Nova.git "$GITHUB_WORKSPACE/SukiSU-Nova"
+          rm -rf drivers/kernelsu KernelSU KernelSU-Next BakaSU FinaSU SukiSU-Nova "$GITHUB_WORKSPACE/SukiSU-Nova"
+          git -c core.askPass=true clone --depth=1 --single-branch --branch "$SUKISU_BRANCH" https://github.com/SukiSU-Nova/SukiSU-Nova.git "$GITHUB_WORKSPACE/SukiSU-Nova"
+          echo "SukiSU-Nova $SUKISU_BRANCH $(git -C "$GITHUB_WORKSPACE/SukiSU-Nova" rev-parse --short=8 HEAD)"
 
           mkdir -p drivers/kernelsu
           if [ -d "$GITHUB_WORKSPACE/SukiSU-Nova/kernel" ]; then
@@ -239,6 +260,24 @@ jobs:
           fi
           echo "Materialized SukiSU-Nova drivers/kernelsu"
 
+          # builtin's Makefile takes its version from the GitHub API and git at build
+          # time. The copy has no .git and an unauthenticated API call can be rate
+          # limited, which leaves the driver at version 13000. Set both here.
+          if [ "$SUKISU_BRANCH" = builtin ]; then
+            MK=drivers/kernelsu/Makefile
+            SHA=$(git -C "$GITHUB_WORKSPACE/SukiSU-Nova" rev-parse --short=8 HEAD)
+            COUNT=$(curl -fsSI -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova/commits?sha=main&per_page=1" \
+              | grep -i '^link:' | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p' || true)
+            [[ "$COUNT" =~ ^[0-9]+$ ]] || { echo "::error::Could not count SukiSU-Nova main commits"; exit 1; }
+            sed -i -E \
+              -e "s|^(LOCAL_COUNT[[:space:]]*:=).*|\1 $COUNT|" \
+              -e "s|^(git_short_sha[[:space:]]*=).*|\1 $SHA|" \
+              -e "s|^(git_branch[[:space:]]*=).*|\1 builtin|" "$MK"
+            grep -qE "^LOCAL_COUNT[[:space:]]*:= $COUNT$" "$MK" || { echo "::error::No LOCAL_COUNT line in $MK"; exit 1; }
+            echo "SukiSU-Nova builtin: LOCAL_COUNT=$COUNT, sha $SHA"
+          fi
+
           if [ -f "drivers/Makefile" ] && ! grep -q "kernelsu" "drivers/Makefile"; then
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> "drivers/Makefile"
           fi
@@ -246,8 +285,68 @@ jobs:
             sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "drivers/Kconfig"
           fi
 
+      - name: Add KernelSU Next
+        if: env.ROOT_PROVIDER == 'ksun'
+        timeout-minutes: 5
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+          GCM_INTERACTIVE: "never"
+          SUSFS: ${{ inputs.susfs }}
+        run: |
+          set -euo pipefail
+          KERNEL_ROOT="${COMMON:-$GITHUB_WORKSPACE/$CONFIG/kernel_platform/common}"
+          DEFCONFIG="${GKI_DEFCONFIG:-$KERNEL_ROOT/arch/arm64/configs/gki_defconfig}"
+          echo "KERNEL_ROOT=$KERNEL_ROOT" >> $GITHUB_ENV
+          SRC="$GITHUB_WORKSPACE/KernelSU-Next"
+          UPSTREAM=https://github.com/KernelSU-Next/KernelSU-Next.git
+
+          # SUSFS needs support on the KernelSU side as well. pershoot's dev-susfs is
+          # KernelSU-Next dev plus SUSFS and Samsung KDP/RKP/DEFEX handling, kept in step
+          # with the gki-android14-6.1-dev SUSFS branch the SUSFS step clones.
+          if [ "$SUSFS" = true ]; then
+            KSUN_REPO=https://github.com/pershoot/KernelSU-Next.git KSUN_BRANCH=dev-susfs
+          else
+            KSUN_REPO=$UPSTREAM KSUN_BRANCH=dev
+          fi
+
+          cd "$KERNEL_ROOT"
+          rm -rf drivers/kernelsu KernelSU KernelSU-Next BakaSU FinaSU SukiSU-Nova "$SRC"
+          git -c core.askPass=true clone -q --filter=blob:none --single-branch --branch "$KSUN_BRANCH" "$KSUN_REPO" "$SRC"
+
+          # The copy built below has no .git, so Kbuild would fall back to version 1.
+          # Count upstream dev commits only, as Kbuild does from a checkout.
+          git -C "$SRC" fetch -q --filter=blob:none --tags "$UPSTREAM" dev
+          BASE=$(git -C "$SRC" merge-base HEAD FETCH_HEAD)
+          VER=$((30000 + $(git -C "$SRC" rev-list --count "$BASE")))
+          TAG=$(git -C "$SRC" describe --tags --abbrev=0 "$BASE" 2>/dev/null || echo v0.0.1)
+          KB="$SRC/kernel/Kbuild"
+          sed -i -E \
+            -e "s/^(KSU_VERSION_FALLBACK :=).*/\1 $VER/" \
+            -e "s/^(KSU_VERSION_TAG_FALLBACK :=).*/\1 $TAG/" "$KB"
+          grep -q "^KSU_VERSION_FALLBACK := $VER$" "$KB" && grep -q "^KSU_VERSION_TAG_FALLBACK := $TAG$" "$KB" || {
+            echo "::error::Could not set the version fallbacks in kernel/Kbuild"
+            exit 1
+          }
+          echo "KernelSU-Next $KSUN_BRANCH $(git -C "$SRC" rev-parse --short=8 HEAD): version $VER, tag $TAG"
+
+          mkdir -p drivers/kernelsu
+          cp -a "$SRC/kernel/." drivers/kernelsu/
+          if [ -f "drivers/Makefile" ] && ! grep -q "kernelsu" "drivers/Makefile"; then
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> "drivers/Makefile"
+          fi
+          if [ -f "drivers/Kconfig" ] && ! grep -q "drivers/kernelsu/Kconfig" "drivers/Kconfig"; then
+            sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "drivers/Kconfig"
+          fi
+
+          # As WildKernels/Samsung_KernelSU_SUSFS does for dev-susfs.
+          if [ "$SUSFS" = true ]; then
+            for c in KSU_SAMSUNG_KDP KSU_SAMSUNG_RKP KSU_SAMSUNG_DEFEX KSU_SAMSUNG_NO_PATCH_TEXT; do
+              "$KERNEL_ROOT/scripts/config" --file "$DEFCONFIG" --disable "$c"
+            done
+          fi
+
       - name: Add BakaSU
-        if: inputs.bakasu == 'true' && inputs.finasu != 'true' && inputs.sukisu_nova != 'true' && env.ROOT_PROVIDER != 'sukisu-nova'
+        if: inputs.bakasu == 'true' && inputs.finasu != 'true' && inputs.sukisu_nova != 'true' && inputs.ksun != 'true' && env.ROOT_PROVIDER != 'sukisu-nova' && env.ROOT_PROVIDER != 'ksun'
         run: |
           set -euo pipefail
           KERNEL_ROOT="${COMMON:-$GITHUB_WORKSPACE/$CONFIG/kernel_platform/common}"
@@ -467,13 +566,17 @@ jobs:
           echo "Manager signature: size=${SIG_SIZE} sha256=${SIG_HASH}"
           grep -n -E "KSU_EXPECTED_SIZE :=|KSU_EXPECTED_HASH :=|-DKSU_VERSION=|KSU_VERSION_FULL :=" "$KB" || true
 
-      - name: add nomount
-        if: inputs.nomount == 'true'
-        uses: ./.github/actions/nomount
-
       - name: Add SUSFS
         if: inputs.susfs == 'true'
         uses: ./.github/actions/susfs-patches
+        with:
+          version: ${{ inputs.susfs_version }}
+
+      - name: add nomount
+        if: inputs.nomount == 'true'
+        uses: ./.github/actions/nomount
+        with:
+          ref: ${{ inputs.nomount_ref }}
 
       - name: Add BBG
         if: inputs.bbg == 'true'
@@ -508,7 +611,7 @@ jobs:
         uses: ./.github/actions/optimization
 
       - name: Set Kernel Configuration Variables
-        if: inputs.bakasu == 'true' || inputs.finasu == 'true' || inputs.sukisu_nova == 'true'
+        if: inputs.bakasu == 'true' || inputs.finasu == 'true' || inputs.sukisu_nova == 'true' || inputs.ksun == 'true'
         uses: ./.github/actions/configs
 
       - name: Clean Root Kconfig & Bypass check_defconfig
@@ -522,7 +625,7 @@ jobs:
             if [[ "${{ inputs.nomount }}" == "true" ]]; then
               grep -q "^CONFIG_NOMOUNT=y" "$DEFCONFIG" || echo "CONFIG_NOMOUNT=y" >> "$DEFCONFIG"
             fi
-            if [[ "${{ inputs.bakasu }}" == "true" || "${{ inputs.finasu }}" == "true" || "${{ inputs.sukisu_nova }}" == "true" ]]; then
+            if [[ "${{ inputs.bakasu }}" == "true" || "${{ inputs.finasu }}" == "true" || "${{ inputs.sukisu_nova }}" == "true" || "${{ inputs.ksun }}" == "true" ]]; then
               grep -q "^CONFIG_KSU=y" "$DEFCONFIG" || echo "CONFIG_KSU=y" >> "$DEFCONFIG"
               if [[ "${{ inputs.susfs }}" == "true" ]]; then
                 grep -q "^CONFIG_KSU_SUSFS=y" "$DEFCONFIG" || echo "CONFIG_KSU_SUSFS=y" >> "$DEFCONFIG"
@@ -566,7 +669,7 @@ jobs:
           NEW_FILE_NAME="${FILE_NAME//Haroon-Kernel/Normie-Kernel}"
           NEW_FILE_NAME="${NEW_FILE_NAME//Haroon/Normie-Kernel}"
 
-          for tag in sukisu-nova SukiSU-Nova finasu FinaSU bakasu BakaSU clean Clean; do
+          for tag in ksun KSUN sukisu-nova SukiSU-Nova finasu FinaSU bakasu BakaSU clean Clean; do
             NEW_FILE_NAME="${NEW_FILE_NAME%"-$tag"}"
           done
 
@@ -692,7 +795,14 @@ jobs:
           fi
           echo "" >> build_summary.md
 
-          if [[ "${{ env.ROOT_PROVIDER }}" == "sukisu-nova" && -d "$GITHUB_WORKSPACE/SukiSU-Nova" ]]; then
+          if [[ "${{ env.ROOT_PROVIDER }}" == "ksun" && -d "$GITHUB_WORKSPACE/KernelSU-Next" ]]; then
+            KSUN_COMMIT=$(git -C "$GITHUB_WORKSPACE/KernelSU-Next" rev-parse HEAD)
+            KSUN_SLUG=KernelSU-Next/KernelSU-Next
+            [[ "${{ inputs.susfs }}" == "true" ]] && KSUN_SLUG=pershoot/KernelSU-Next
+            echo "- **KernelSU Next**: [$KSUN_COMMIT](https://github.com/$KSUN_SLUG/commit/$KSUN_COMMIT)" >> "$GITHUB_WORKSPACE/build_summary.md"
+          elif [[ "${{ env.ROOT_PROVIDER }}" == "ksun" ]]; then
+            echo "- **KernelSU Next**: enabled (commit unavailable)" >> build_summary.md
+          elif [[ "${{ env.ROOT_PROVIDER }}" == "sukisu-nova" && -d "$GITHUB_WORKSPACE/SukiSU-Nova" ]]; then
             SUKISU_COMMIT=$(git -C "$GITHUB_WORKSPACE/SukiSU-Nova" rev-parse HEAD)
             SUKISU_URL="https://github.com/SukiSU-Nova/SukiSU-Nova/commit/$SUKISU_COMMIT"
             echo "- **SukiSU-Nova**: [$SUKISU_COMMIT]($SUKISU_URL)" >> "$GITHUB_WORKSPACE/build_summary.md"
@@ -736,7 +846,7 @@ jobs:
           if [ -d "$GITHUB_WORKSPACE/susfs4ksu" ]; then
             cd "$GITHUB_WORKSPACE/susfs4ksu"
             SUSFS_COMMIT=$(git rev-parse HEAD)
-            SUSFS_URL="https://gitlab.com/simonpunk/susfs4ksu/-/commit/$SUSFS_COMMIT"
+            SUSFS_URL="https://gitlab.com/pershoot/susfs4ksu/-/commit/$SUSFS_COMMIT"
             echo "- **SUSFS4KSU**: [$SUSFS_COMMIT]($SUSFS_URL)" >> "$GITHUB_WORKSPACE/build_summary.md"
             cd "$GITHUB_WORKSPACE"
           else

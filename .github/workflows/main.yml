@@ -33,12 +33,13 @@ on:
         required: true
         type: choice
         options:
-          - both
+          - all
+          - ksun
           - sukisu-nova
           - bakasu
           - finasu
           - clean
-        default: both
+        default: all
 
       include_managers:
         description: "Download & Attach KSU Manager APKs to Releases"
@@ -67,6 +68,12 @@ on:
         required: false
         type: boolean
         default: true
+
+      susfs_version:
+        description: "SUSFS version the source must carry"
+        required: false
+        type: string
+        default: v2.4.0
 
       nomount:
         description: "NoMount"
@@ -129,13 +136,36 @@ on:
         default: true
 
 jobs:
+  nomount-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Resolve the latest NoMount Suite release
+        id: resolve
+        if: inputs.nomount == true
+        run: |
+          set -euo pipefail
+          # Resolved once, so every kernel and the attached module zip come from the same release.
+          url=$(curl -fsSIL -o /dev/null -w '%{url_effective}' https://github.com/Bouteillepleine/NoMount-Suite/releases/latest)
+          tag=${url##*/}
+          case "$tag" in
+            v[0-9]*) ;;
+            *) echo "::error::Could not resolve the latest NoMount Suite release"; exit 1 ;;
+          esac
+          echo "NoMount Suite $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build-samsung:
+    needs: nomount-release
     uses: ./.github/workflows/kernel-samsung.yml
     secrets: inherit
     with:
       oneui_targets: ${{ inputs.oneui_targets }}
       root_provider: ${{ inputs.root_provider }}
       susfs: ${{ inputs.susfs }}
+      susfs_version: ${{ inputs.susfs_version }}
+      nomount_ref: ${{ needs.nomount-release.outputs.tag || 'latest' }}
       bbg: ${{ inputs.bbg }}
       unicodefix: ${{ inputs.unicodefix }}
       nomount: ${{ inputs.nomount }}
@@ -149,6 +179,7 @@ jobs:
       lto: ${{ inputs.lto }}
 
   fetch-managers:
+    needs: nomount-release
     runs-on: ubuntu-latest
     if: (inputs.root_provider != 'clean' && inputs.include_managers == true) || inputs.nomount == true
     steps:
@@ -208,13 +239,18 @@ jobs:
             [ "$found" -eq 1 ] || echo "No arm64 .apk assets found in release of $slug"
           }
 
-          if [[ "$ROOT_PROVIDER" == "both" || "$ROOT_PROVIDER" == "sukisu-nova" ]]; then
+          want() { [[ "$ROOT_PROVIDER" == all || "$ROOT_PROVIDER" == both || "$ROOT_PROVIDER" == "$1" ]]; }
+
+          if want ksun; then
+            fetch_repo_apk "KernelSU-Next/KernelSU-Next" "KernelSU-Next"
+          fi
+          if want sukisu-nova; then
             fetch_repo_apk "SukiSU-Nova/SukiSU-Nova" "SukiSU-Nova"
           fi
-          if [[ "$ROOT_PROVIDER" == "both" || "$ROOT_PROVIDER" == "bakasu" ]]; then
+          if want bakasu; then
             fetch_repo_apk "Baka-SU/BakaSU" "BakaSU"
           fi
-          if [[ "$ROOT_PROVIDER" == "both" || "$ROOT_PROVIDER" == "finasu" ]]; then
+          if want finasu; then
             fetch_repo_apk "LyraVoid/FinaSU" "FinaSU" "${FINASU_REF:-}"
           fi
 
@@ -224,14 +260,13 @@ jobs:
         if: inputs.nomount == true
         env:
           GH_TOKEN: ${{ github.token }}
+          NM_TAG: ${{ needs.nomount-release.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p manager-apks
-          json=$(curl -fsSL -H "Accept: application/vnd.github+json" ${GH_TOKEN:+-H "Authorization: Bearer ${GH_TOKEN}"} "https://api.github.com/repos/Bouteillepleine/NoMount-Suite/releases/latest" || true)
-          if [ -z "$json" ] || ! echo "$json" | jq -e '.assets' >/dev/null 2>&1; then
-            json=$(curl -fsSL -H "Accept: application/vnd.github+json" ${GH_TOKEN:+-H "Authorization: Bearer ${GH_TOKEN}"} "https://api.github.com/repos/Bouteillepleine/NoMount-Suite/releases" | jq '.[0] // empty')
-          fi
-          [ -n "$json" ] || { echo "::warning::No release metadata found for Bouteillepleine/NoMount-Suite"; exit 0; }
+          # The same release the kernels were built from.
+          json=$(curl -fsSL -H "Accept: application/vnd.github+json" ${GH_TOKEN:+-H "Authorization: Bearer ${GH_TOKEN}"} "https://api.github.com/repos/Bouteillepleine/NoMount-Suite/releases/tags/$NM_TAG" || true)
+          [ -n "$json" ] || { echo "::warning::No release metadata found for Bouteillepleine/NoMount-Suite $NM_TAG"; exit 0; }
 
           asset_line=$(echo "$json" | jq -r '.assets[]? | select(.name | startswith("00_NoMount-Module") and endswith(".zip")) | [.name, .browser_download_url] | @tsv' | head -n 1)
           asset_name=$(printf '%s' "$asset_line" | cut -f1)
@@ -1074,6 +1109,7 @@ jobs:
       contents: write
       actions: read
     needs:
+      - nomount-release
       - build-samsung
       - build-normie-battery
       - fetch-managers
@@ -1083,6 +1119,7 @@ jobs:
       RELEASE_NAME: ""
       RELEASE_BODY: ""
       NEW_TAG: ""
+      KSUN_HASH: ""
       SUKISU_HASH: ""
       BAKASU_HASH: ""
       FINASU_HASH: ""
@@ -1111,13 +1148,14 @@ jobs:
 
       - name: Generate New Tag
         if: inputs.release_type != 'Actions'
+        env:
+          SUSFS_VERSION: ${{ inputs.susfs_version }}
         run: |
-            LATEST_TAG=$(gh api repos/${{ github.repository }}/tags --jq '.[0].name' 2>/dev/null || echo "")
-            if [ -z "$LATEST_TAG" ]; then
-              LATEST_TAG="v2.4.0-r0"
-            fi
-
-            NEW_TAG=$(echo "$LATEST_TAG" | awk -F'-r' '{suffix=$2; if (!suffix) suffix=0; suffix++; printf "%s-r%d", $1, suffix}')
+            # Tags are <SUSFS version>-r<n>; a new SUSFS version starts again at r1.
+            PREFIX="${SUSFS_VERSION#v}"
+            LAST=$(gh api --paginate "repos/${{ github.repository }}/tags" --jq '.[].name' 2>/dev/null \
+              | grep -E "^${PREFIX//./\\.}-r[0-9]+$" | sed 's/.*-r//' | sort -n | tail -n 1 || true)
+            NEW_TAG="${PREFIX}-r$(( ${LAST:-0} + 1 ))"
 
             echo "New tag: $NEW_TAG"
             echo "NEW_TAG=${NEW_TAG}" >> $GITHUB_ENV
@@ -1190,18 +1228,30 @@ jobs:
           ls -lh "$GITHUB_WORKSPACE"/*-AnyKernel3-*.zip "$GITHUB_WORKSPACE"/Normie-WALT-Battery-v1.10.zip "$GITHUB_WORKSPACE"/00_NoMount-Module*.zip "$GITHUB_WORKSPACE"/*.apk 2>/dev/null || true
 
       - name: get commit hashes
+        env:
+          NM_TAG: ${{ needs.nomount-release.outputs.tag }}
         run: |
+         RP="${{ inputs.root_provider }}"
+         if [ "$RP" = both ]; then RP=all; fi
          if [[ "${{ inputs.susfs }}" == "true" ]]; then
-           echo "SUSFS_61=$(git ls-remote https://gitlab.com/simonpunk/susfs4ksu.git refs/heads/gki-android14-6.1 | cut -f1)" >> $GITHUB_ENV
+           echo "SUSFS_61=$(git ls-remote https://gitlab.com/pershoot/susfs4ksu.git refs/heads/gki-android14-6.1-dev | cut -f1)" >> $GITHUB_ENV
          fi
-         if [[ "${{ inputs.root_provider }}" == "both" || "${{ inputs.root_provider }}" == "sukisu-nova" ]]; then
-           SUKISU_REF=$(git ls-remote --symref https://github.com/SukiSU-Nova/SukiSU-Nova.git HEAD | awk '/^ref:/ {print $2}')
-           echo "SUKISU_HASH=$(git ls-remote https://github.com/SukiSU-Nova/SukiSU-Nova.git "${SUKISU_REF:-HEAD}" | cut -f1)" >> $GITHUB_ENV
+         if [[ "$RP" == "all" || "$RP" == "ksun" ]]; then
+           if [[ "${{ inputs.susfs }}" == "true" ]]; then
+             echo "KSUN_HASH=$(git ls-remote https://github.com/pershoot/KernelSU-Next.git refs/heads/dev-susfs | cut -f1) (pershoot dev-susfs)" >> $GITHUB_ENV
+           else
+             echo "KSUN_HASH=$(git ls-remote https://github.com/KernelSU-Next/KernelSU-Next.git refs/heads/dev | cut -f1)" >> $GITHUB_ENV
+           fi
          fi
-         if [[ "${{ inputs.root_provider }}" == "both" || "${{ inputs.root_provider }}" == "bakasu" ]]; then
+         if [[ "$RP" == "all" || "$RP" == "sukisu-nova" ]]; then
+           SUKISU_BRANCH=main
+           if [[ "${{ inputs.susfs }}" == "true" ]]; then SUKISU_BRANCH=builtin; fi
+           echo "SUKISU_HASH=$(git ls-remote https://github.com/SukiSU-Nova/SukiSU-Nova.git "refs/heads/$SUKISU_BRANCH" | cut -f1) ($SUKISU_BRANCH)" >> $GITHUB_ENV
+         fi
+         if [[ "$RP" == "all" || "$RP" == "bakasu" ]]; then
            echo "BAKASU_HASH=$(git ls-remote https://github.com/Baka-SU/BakaSU.git refs/heads/main | cut -f1)" >> $GITHUB_ENV
          fi
-         if [[ "${{ inputs.root_provider }}" == "both" || "${{ inputs.root_provider }}" == "finasu" ]]; then
+         if [[ "$RP" == "all" || "$RP" == "finasu" ]]; then
            FINASU_REF=$(git ls-remote --symref https://github.com/LyraVoid/FinaSU.git HEAD | awk '/^ref:/ {print $2}')
            echo "FINASU_HASH=$(git ls-remote https://github.com/LyraVoid/FinaSU.git "$FINASU_REF" | cut -f1)" >> $GITHUB_ENV
          fi
@@ -1209,14 +1259,19 @@ jobs:
            echo "BBG_HASH=$(git ls-remote https://github.com/vc-teahouse/Baseband-guard.git refs/heads/main | cut -f1)" >> $GITHUB_ENV
          fi
          if [[ "${{ inputs.nomount }}" == "true" ]]; then
-           echo "NM_HASH=$(git ls-remote https://github.com/Bouteillepleine/NoMount-Suite.git refs/heads/main | cut -f1)" >> $GITHUB_ENV
+           echo "NM_HASH=$NM_TAG" >> $GITHUB_ENV
          fi
 
       - name: Set dynamic release title and body
         run: |
-          case "${{ inputs.root_provider }}" in
-            both)
-              echo "RELEASE_NAME=Samsung SM-S928B Normie-Kernel With SukiSU-Nova, BakaSU, FinaSU & SUSFS" >> $GITHUB_ENV
+          RP="${{ inputs.root_provider }}"
+          if [ "$RP" = both ]; then RP=all; fi
+          case "$RP" in
+            all)
+              echo "RELEASE_NAME=Samsung SM-S928B Normie-Kernel With KernelSU Next, SukiSU-Nova, BakaSU, FinaSU & SUSFS" >> $GITHUB_ENV
+              ;;
+            ksun)
+              echo "RELEASE_NAME=Samsung SM-S928B Normie-Kernel With KernelSU Next & SUSFS" >> $GITHUB_ENV
               ;;
             sukisu-nova)
               echo "RELEASE_NAME=Samsung SM-S928B Normie-Kernel With SukiSU-Nova & SUSFS" >> $GITHUB_ENV
@@ -1242,19 +1297,29 @@ jobs:
           -> Supported ROMs - One UI 8, One UI 8.5 & One UI 9 (SM-S928B android14-6.1 GKI)
           EOF
 
-          if [[ "${{ inputs.root_provider }}" == "both" || "${{ inputs.root_provider }}" == "sukisu-nova" ]]; then
-          cat <<'EOF' >> release_body.md
-          -> SukiSU-Nova - https://github.com/SukiSU-Nova/SukiSU-Nova
-          EOF
+          if [[ "$RP" == "all" || "$RP" == "ksun" ]]; then
+            if [[ "${{ inputs.susfs }}" == "true" ]]; then
+              echo "-> KernelSU Next - https://github.com/KernelSU-Next/KernelSU-Next (built from pershoot's dev-susfs: KernelSU Next dev with SUSFS support)" >> release_body.md
+            else
+              echo "-> KernelSU Next - https://github.com/KernelSU-Next/KernelSU-Next (dev)" >> release_body.md
+            fi
           fi
 
-          if [[ "${{ inputs.root_provider }}" == "both" || "${{ inputs.root_provider }}" == "bakasu" ]]; then
+          if [[ "$RP" == "all" || "$RP" == "sukisu-nova" ]]; then
+            if [[ "${{ inputs.susfs }}" == "true" ]]; then
+              echo "-> SukiSU-Nova - https://github.com/SukiSU-Nova/SukiSU-Nova (builtin branch, with in-kernel SUSFS)" >> release_body.md
+            else
+              echo "-> SukiSU-Nova - https://github.com/SukiSU-Nova/SukiSU-Nova (main)" >> release_body.md
+            fi
+          fi
+
+          if [[ "$RP" == "all" || "$RP" == "bakasu" ]]; then
           cat <<'EOF' >> release_body.md
           -> BakaSU - https://github.com/Baka-SU/BakaSU
           EOF
           fi
 
-          if [[ "${{ inputs.root_provider }}" == "both" || "${{ inputs.root_provider }}" == "finasu" ]]; then
+          if [[ "$RP" == "all" || "$RP" == "finasu" ]]; then
           cat <<'EOF' >> release_body.md
           -> FinaSU - https://github.com/LyraVoid/FinaSU
           EOF
@@ -1268,7 +1333,7 @@ jobs:
 
           if [[ "${{ inputs.susfs }}" == "true" ]]; then
           cat <<'EOF' >> release_body.md
-          -> SUSFS - https://gitlab.com/simonpunk/susfs4ksu
+          -> SUSFS ${{ inputs.susfs_version }} - https://gitlab.com/simonpunk/susfs4ksu (built from pershoot's gki-android14-6.1-dev, which adds a few commits on top)
           -> SUSFS Inline hooks
           -> /proc/config.gz Stealth Masking (hides KSU, BBG, TMPFS_XATTR, WireGuard, BBR)
           EOF
@@ -1288,7 +1353,7 @@ jobs:
 
           if [[ "${{ inputs.nomount }}" == "true" ]]; then
           cat <<'EOF' >> release_body.md
-          -> NoMount Suite (Prism VFS engine) - https://github.com/Bouteillepleine/NoMount-Suite
+          -> NoMount Suite ${{ needs.nomount-release.outputs.tag }} (Prism VFS engine) - https://github.com/Bouteillepleine/NoMount-Suite (the kernel and the attached module come from this release)
           EOF
           fi
 
@@ -1339,13 +1404,48 @@ jobs:
           fi
           fi
 
-          if compgen -G "$GITHUB_WORKSPACE/*.apk" >/dev/null || compgen -G "$GITHUB_WORKSPACE/00_NoMount-Module*.zip" >/dev/null; then
-          cat <<'EOF' >> release_body.md
-          -> Manager APKs & Metamodule Attached - Matching arm64 manager APK(s) and/or NoMount Suite metamodule ZIP (00_NoMount-Module-*.zip) are included in the release assets
-          EOF
-          fi
-
           echo "-> Built using LTO: ${{ inputs.lto }}" >> release_body.md
+
+          shopt -s nullglob
+          {
+            echo ""
+            echo "Attached:"
+            for f in *-AnyKernel3-*.zip; do
+              echo "- $f"
+            done
+            for f in *.apk; do
+              case "$f" in
+                KernelSU-Next-*) r="KernelSU Next manager" ;;
+                SukiSU-Nova-*) r="SukiSU-Nova manager" ;;
+                BakaSU-*) r="BakaSU manager" ;;
+                FinaSU-*) r="FinaSU manager" ;;
+                *) r="manager" ;;
+              esac
+              case "$f" in *spoofed*) r="$r, spoofed package name" ;; esac
+              echo "- $f: $r"
+            done
+            for f in 00_NoMount-Module*.zip; do
+              echo "- $f: NoMount Suite module, install it in the manager"
+            done
+            for f in Normie-WALT-Battery-v1.10.zip; do
+              echo "- $f: companion module"
+            done
+          } >> release_body.md
+
+          if [[ "$RP" != "clean" ]]; then
+            NM_ZIP=(00_NoMount-Module*.zip)
+            {
+              echo ""
+              echo "Installation:"
+              echo "1. Back up your current boot.img."
+              echo "2. Flash the AnyKernel3 zip for your One UI version (Oneui8, Oneui8.5 or Oneui9) and root manager, then reboot."
+              echo "3. Install the manager APK for that root manager, listed under Attached."
+              if [ ${#NM_ZIP[@]} -gt 0 ]; then
+                echo "4. In the manager, install ${NM_ZIP[0]} and reboot. KernelSU Next, SukiSU-Nova and BakaSU mount module files only through a metamodule, and NoMount Suite is one. Without a metamodule, root works but the system/ files that modules ship are not mounted."
+              fi
+            } >> release_body.md
+          fi
+          shopt -u nullglob
 
           if [[ "${{ inputs.root_provider }}" == "clean" ]]; then
           cat <<'EOF' >> release_body.md
@@ -1363,6 +1463,11 @@ jobs:
 
           Commit Hashes:
           EOF
+          if [[ -n "${KSUN_HASH}" ]]; then
+          cat <<'EOF' >> release_body.md
+          KernelSU Next: ${{ env.KSUN_HASH }}
+          EOF
+          fi
           if [[ -n "${SUKISU_HASH}" ]]; then
           cat <<'EOF' >> release_body.md
           SukiSU-Nova: ${{ env.SUKISU_HASH }}
@@ -1380,7 +1485,7 @@ jobs:
           fi
           if [[ "${{ inputs.susfs }}" == "true" ]]; then
           cat <<'EOF' >> release_body.md
-          SUSFS (android14-6.1): ${{ env.SUSFS_61 }}
+          SUSFS ${{ inputs.susfs_version }} (pershoot gki-android14-6.1-dev): ${{ env.SUSFS_61 }}
           EOF
           fi
           if [[ "${{ inputs.bbg }}" == "true" ]]; then

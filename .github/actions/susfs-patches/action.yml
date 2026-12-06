@@ -1,25 +1,32 @@
 name: apply susfs patches
 description: apply susfs patches
 inputs:
-  nomount:
-    description: 'nomount'
-    required: true
+  version:
+    description: 'SUSFS_VERSION the cloned source must carry'
+    required: false
+    default: v2.4.0
 
 runs:
   using: composite
   steps:
     - name: clone susfs
       shell: bash
+      env:
+        SUSFS_WANT: ${{ inputs.version }}
       run: |
-        SUSFS_BRANCH="gki-$ANDROID_VER-$KERNEL_VER"
-        git clone --depth 1 -b "$SUSFS_BRANCH" --single-branch https://gitlab.com/simonpunk/susfs4ksu.git
+        set -euo pipefail
+        # pershoot's -dev branch is simonpunk's gki-<android>-<kernel> plus the commits
+        # pershoot's KernelSU-Next dev-susfs is built against. Clone it whole: picking
+        # the newest two commits off it dropped the third.
+        SUSFS_BRANCH="gki-$ANDROID_VER-$KERNEL_VER-dev"
+        git clone -q --depth 1 -b "$SUSFS_BRANCH" --single-branch https://gitlab.com/pershoot/susfs4ksu.git
 
-        git config --global user.name "github-actions[bot]"
-        git config --global user.email "41898282+github-actions[bot]@://github.com"
-
-        cd susfs4ksu
-        git fetch https://gitlab.com/pershoot/susfs4ksu.git gki-android14-6.1-dev
-        git log ..FETCH_HEAD --oneline -n 2 | awk '{print $1}' | tac | xargs git cherry-pick
+        SUSFS_HAVE=$(sed -n -E 's/^#define SUSFS_VERSION "([^"]+)".*/\1/p' susfs4ksu/kernel_patches/include/linux/susfs.h)
+        echo "SUSFS $SUSFS_HAVE from pershoot/susfs4ksu $SUSFS_BRANCH ($(git -C susfs4ksu rev-parse --short HEAD))"
+        [ "$SUSFS_HAVE" = "$SUSFS_WANT" ] || {
+          echo "::error::$SUSFS_BRANCH carries SUSFS ${SUSFS_HAVE:-none}, expected $SUSFS_WANT"
+          exit 1
+        }
 
         SUSFS4KSU="$ROOT/susfs4ksu"
         echo "SUSFS4KSU=$SUSFS4KSU" >> $GITHUB_ENV

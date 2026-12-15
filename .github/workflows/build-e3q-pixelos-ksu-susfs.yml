@@ -1,0 +1,171 @@
+name: Build S24 Ultra Kernel (PixelOS - WhySooooFurious ksu-susfs)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Kernel source repository"
+        required: true
+        default: "https://github.com/WhySooooFurious/android_kernel_samsung_sm8650.git"
+      kernel_branch:
+        description: "Kernel branch"
+        required: true
+        default: "ksu-susfs"
+      defconfig_target:
+        description: "Defconfig target (auto-detects e3q defconfig if 'auto')"
+        required: true
+        default: "auto"
+      match_pixelos_vermagic:
+        description: "Lock version suffix to -gbffc5f4c for PixelOS modules"
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Samsung_KernelSU_SUSFS
+        uses: actions/checkout@v4
+        with:
+          path: repo_root
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl dwarves flex git \
+            libelf-dev libssl-dev perl python3 rsync zip unzip cpio lz4 zstd patch
+
+      - name: Download LineageOS AOSP Clang toolchain
+        run: |
+          set -e
+          mkdir -p clang
+          DOWNLOADED=0
+
+          for spec in \
+            "android_prebuilts_clang_kernel_linux-x86_clang-r530567:lineage-23.0" \
+            "android_prebuilts_clang_kernel_linux-x86_clang-r522817:lineage-23.0" \
+            "android_prebuilts_clang_kernel_linux-x86_clang-r522817:lineage-22.1" \
+            "android_prebuilts_clang_kernel_linux-x86_clang-r522817:lineage-22.0"; do
+            REPO_NAME="${spec%%:*}"
+            BRANCH_NAME="${spec##*:}"
+            URL="https://github.com/LineageOS/${REPO_NAME}/archive/refs/heads/${BRANCH_NAME}.tar.gz"
+            echo "Trying ${URL}..."
+            if curl -fL --retry 3 --retry-delay 5 "$URL" -o clang.tar.gz; then
+              tar -xzf clang.tar.gz --strip-components=1 -C clang
+              rm -f clang.tar.gz
+              if ./clang/bin/clang --version >/dev/null 2>&1; then
+                DOWNLOADED=1
+                break
+              fi
+              rm -rf clang/*
+            fi
+          done
+
+          [ "$DOWNLOADED" -eq 1 ] || { echo "Failed to download a working LineageOS Clang toolchain"; exit 1; }
+          ./clang/bin/clang --version
+
+      - name: Clone WhySooooFurious SM8650 kernel (ksu-susfs)
+        env:
+          KERNEL_REPO: ${{ github.event.inputs.kernel_repo }}
+          KERNEL_BRANCH: ${{ github.event.inputs.kernel_branch }}
+        run: |
+          git clone --depth=1 --recurse-submodules -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel_src
+          git -C kernel_src log -n 1 --oneline
+
+      - name: Configure S24 Ultra (e3q) for PixelOS
+        working-directory: kernel_src
+        env:
+          DEFCONFIG_TARGET: ${{ github.event.inputs.defconfig_target }}
+          MATCH_PIXELOS_VERMAGIC: ${{ github.event.inputs.match_pixelos_vermagic }}
+        run: |
+          set -ex
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+
+          if [ "$DEFCONFIG_TARGET" != "auto" ]; then
+            make O=out "$DEFCONFIG_TARGET"
+          elif [ -f arch/arm64/configs/e3q_defconfig ]; then
+            make O=out e3q_defconfig
+          elif [ -f arch/arm64/configs/oem/e3q_defconfig ]; then
+            if grep -q "^CONFIG_ARM64=y" arch/arm64/configs/oem/e3q_defconfig; then
+              make O=out oem/e3q_defconfig
+            else
+              make O=out gki_defconfig vendor/pineapple_GKI.config oem/pineapple_sec_defconfig oem/e3q_defconfig
+            fi
+          elif [ -f arch/arm64/configs/vendor/e3q.config ]; then
+            make O=out gki_defconfig vendor/pineapple_GKI.config vendor/e3q.config
+          else
+            echo "Available e3q configs:"
+            find arch/arm64/configs -iname "*e3q*" -o -iname "*pineapple*"
+            exit 1
+          fi
+
+          ./scripts/config --file out/.config \
+            -e CONFIG_KSU \
+            -e CONFIG_KSU_SUSFS \
+            -e CONFIG_KSU_SUSFS_SUS_PATH \
+            -e CONFIG_KSU_SUSFS_SUS_MOUNT \
+            -e CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT \
+            -e CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT \
+            -e CONFIG_KSU_SUSFS_TRY_UMOUNT \
+            -e CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT \
+            -e CONFIG_KSU_SUSFS_SPOOF_UNAME \
+            -d CONFIG_KSU_SUSFS_ENABLE_LOG \
+            -e CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            -e CONFIG_KSU_SUSFS_OPEN_REDIRECT \
+            -e CONFIG_KSU_SUSFS_SUS_MAP
+
+          if [ "$MATCH_PIXELOS_VERMAGIC" = "true" ]; then
+            rm -f localversion*
+            ./scripts/config --file out/.config \
+              -d CONFIG_LOCALVERSION_AUTO \
+              --set-str CONFIG_LOCALVERSION "-gbffc5f4c"
+          fi
+
+          make O=out olddefconfig
+          make O=out include/generated/utsrelease.h
+          UTS_REL=$(grep UTS_RELEASE out/include/generated/utsrelease.h | cut -d'"' -f2 || echo "unknown")
+
+          {
+            echo "### S24 Ultra (`e3q`) PixelOS KernelSU + SUSFS Summary"
+            echo "| Kconfig | Resolved Value |"
+            echo "| :--- | :--- |"
+            echo "| \`UTS_RELEASE\` | \`${UTS_REL}\` |"
+            for sym in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_LOCALVERSION; do
+              val=$(grep -E "^${sym}=" out/.config || echo "not set")
+              echo "| \`${sym}\` | \`${val}\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compile kernel Image
+        working-directory: kernel_src
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          make -j$(nproc --all) O=out Image || { make -j1 O=out Image; exit 1; }
+          strings out/arch/arm64/boot/Image | grep -i susfs | head -n 10
+
+      - name: Package AnyKernel3.zip
+        run: |
+          test -s kernel_src/out/arch/arm64/boot/Image
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3_pack
+          rm -rf ak3_pack/.git
+          sed -i 's/^do\.devicecheck=.*/do.devicecheck=0/g' ak3_pack/anykernel.sh
+          sed -i 's/^supported\.versions=.*/supported.versions=/g' ak3_pack/anykernel.sh
+          sed -i 's/^device\.name1=.*/device.name1=e3q/g' ak3_pack/anykernel.sh
+          sed -i 's/^device\.name2=.*/device.name2=SM-S928B/g' ak3_pack/anykernel.sh
+          sed -i 's|^BLOCK=.*|BLOCK=auto;|g' ak3_pack/anykernel.sh
+          sed -i 's|^IS_SLOT_DEVICE=.*|IS_SLOT_DEVICE=0;|g' ak3_pack/anykernel.sh
+          cp kernel_src/out/arch/arm64/boot/Image ak3_pack/Image
+          cd ak3_pack && zip -r9 "$GITHUB_WORKSPACE/AnyKernel3-PixelOS-e3q-KSU-SUSFS.zip" . -x '*.git*'
+
+      - name: Upload AnyKernel3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-PixelOS-e3q-KSU-SUSFS
+          path: AnyKernel3-PixelOS-e3q-KSU-SUSFS.zip

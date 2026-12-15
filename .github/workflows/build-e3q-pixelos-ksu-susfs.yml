@@ -1,4 +1,8 @@
-name: Build S24 Ultra Kernel (PixelOS - WhySooooFurious ksu-susfs)
+name: Build PixelOS Kernel (SM-S928B / e3q - WhySooooFurious ksu-susfs)
+
+permissions:
+  contents: read
+  actions: write
 
 on:
   workflow_dispatch:
@@ -11,29 +15,58 @@ on:
         description: "Kernel branch"
         required: true
         default: "ksu-susfs"
+      ak3_branch:
+        description: "Branch in this repo containing AnyKernel3 (e.g. AnyKernel3)"
+        required: true
+        default: "AnyKernel3"
       defconfig_target:
-        description: "Defconfig target (auto-detects e3q defconfig if 'auto')"
+        description: "Defconfig target ('auto' detects e3q defconfig)"
         required: true
         default: "auto"
-      match_pixelos_vermagic:
-        description: "Lock version suffix to -gbffc5f4c for PixelOS modules"
+      localversion_suffix:
+        description: "Kernel LOCALVERSION suffix ('native' keeps source default, or '-gbffc5f4c' for PixelOS)"
+        required: true
+        default: "-gbffc5f4c"
+      lto:
+        description: "Choose LTO mode"
+        required: true
+        type: choice
+        options:
+          - default
+          - thin
+          - full
+        default: default
+      ccache:
+        description: "Enable CCache"
+        required: false
         type: boolean
         default: true
 
 jobs:
-  build:
+  build-pixelos:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout Samsung_KernelSU_SUSFS
+      - name: Checkout workflow & actions (main)
+        uses: actions/checkout@v4
+
+      - name: Checkout repo AnyKernel3 template
         uses: actions/checkout@v4
         with:
-          path: repo_root
+          ref: ${{ inputs.ak3_branch }}
+          path: AnyKernel3
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential ccache curl dwarves flex git \
             libelf-dev libssl-dev perl python3 rsync zip unzip cpio lz4 zstd patch
+
+      - name: Setup ccache
+        if: ${{ inputs.ccache }}
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: pixelos-e3q-${{ inputs.kernel_branch }}-${{ inputs.lto }}
+          max-size: 4G
 
       - name: Download LineageOS AOSP Clang toolchain
         run: |
@@ -66,17 +99,21 @@ jobs:
 
       - name: Clone WhySooooFurious SM8650 kernel (ksu-susfs)
         env:
-          KERNEL_REPO: ${{ github.event.inputs.kernel_repo }}
-          KERNEL_BRANCH: ${{ github.event.inputs.kernel_branch }}
+          KERNEL_REPO: ${{ inputs.kernel_repo }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
         run: |
           git clone --depth=1 --recurse-submodules -b "$KERNEL_BRANCH" "$KERNEL_REPO" kernel_src
           git -C kernel_src log -n 1 --oneline
+          if [ -d kernel_src/KernelSU/.git ]; then
+            echo "Nested KernelSU commit: $(git -C kernel_src/KernelSU rev-parse --short HEAD)"
+          fi
 
       - name: Configure S24 Ultra (e3q) for PixelOS
         working-directory: kernel_src
         env:
-          DEFCONFIG_TARGET: ${{ github.event.inputs.defconfig_target }}
-          MATCH_PIXELOS_VERMAGIC: ${{ github.event.inputs.match_pixelos_vermagic }}
+          DEFCONFIG_TARGET: ${{ inputs.defconfig_target }}
+          LOCALVERSION_SUFFIX: ${{ inputs.localversion_suffix }}
+          LTO_MODE: ${{ inputs.lto }}
         run: |
           set -ex
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
@@ -97,11 +134,12 @@ jobs:
           elif [ -f arch/arm64/configs/vendor/e3q.config ]; then
             make O=out gki_defconfig vendor/pineapple_GKI.config vendor/e3q.config
           else
-            echo "Available e3q configs:"
+            echo "Available e3q / pineapple configs:"
             find arch/arm64/configs -iname "*e3q*" -o -iname "*pineapple*"
             exit 1
           fi
 
+          # Preserve WhySooooFurious KernelSU + SUSFS symbols while disabling verbose dmesg log
           ./scripts/config --file out/.config \
             -e CONFIG_KSU \
             -e CONFIG_KSU_SUSFS \
@@ -118,11 +156,20 @@ jobs:
             -e CONFIG_KSU_SUSFS_OPEN_REDIRECT \
             -e CONFIG_KSU_SUSFS_SUS_MAP
 
-          if [ "$MATCH_PIXELOS_VERMAGIC" = "true" ]; then
+          case "$LTO_MODE" in
+            thin)
+              ./scripts/config --file out/.config -d CONFIG_LTO_NONE -e CONFIG_LTO_CLANG_THIN -d CONFIG_LTO_CLANG_FULL
+              ;;
+            full)
+              ./scripts/config --file out/.config -d CONFIG_LTO_NONE -d CONFIG_LTO_CLANG_THIN -e CONFIG_LTO_CLANG_FULL
+              ;;
+          esac
+
+          if [ "$LOCALVERSION_SUFFIX" != "native" ]; then
             rm -f localversion*
             ./scripts/config --file out/.config \
               -d CONFIG_LOCALVERSION_AUTO \
-              --set-str CONFIG_LOCALVERSION "-gbffc5f4c"
+              --set-str CONFIG_LOCALVERSION "$LOCALVERSION_SUFFIX"
           fi
 
           make O=out olddefconfig
@@ -130,11 +177,11 @@ jobs:
           UTS_REL=$(grep UTS_RELEASE out/include/generated/utsrelease.h | cut -d'"' -f2 || echo "unknown")
 
           {
-            echo "### S24 Ultra (`e3q`) PixelOS KernelSU + SUSFS Summary"
-            echo "| Kconfig | Resolved Value |"
+            echo "### S24 Ultra (`e3q`) PixelOS KernelSU + SUSFS Build Summary"
+            echo "| Kconfig / Metadata | Resolved Value |"
             echo "| :--- | :--- |"
             echo "| \`UTS_RELEASE\` | \`${UTS_REL}\` |"
-            for sym in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_LOCALVERSION; do
+            for sym in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_LTO_CLANG_THIN CONFIG_LTO_CLANG_FULL CONFIG_LOCALVERSION; do
               val=$(grep -E "^${sym}=" out/.config || echo "not set")
               echo "| \`${sym}\` | \`${val}\` |"
             done
@@ -142,30 +189,50 @@ jobs:
 
       - name: Compile kernel Image
         working-directory: kernel_src
+        env:
+          USE_CCACHE: ${{ inputs.ccache }}
         run: |
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           export ARCH=arm64
           export LLVM=1
           export LLVM_IAS=1
+
+          if [ "$USE_CCACHE" = "true" ]; then
+            export CC="ccache clang"
+            export HOSTCC="ccache clang"
+          fi
+
           make -j$(nproc --all) O=out Image || { make -j1 O=out Image; exit 1; }
-          strings out/arch/arm64/boot/Image | grep -i susfs | head -n 10
+          strings out/arch/arm64/boot/Image | grep -i susfs | head -n 10 || true
 
-      - name: Package AnyKernel3.zip
+      - name: Prepare AnyKernel3 via repo ak3zip-prep action
+        uses: ./.github/actions/ak3zip-prep
+        env:
+          CONFIG: ${{ github.workspace }}/kernel_src
+          COMMON: ${{ github.workspace }}/kernel_src
+          ANYKERNEL3: ${{ github.workspace }}/AnyKernel3
+          BRANCH: SM-S928B-PixelOS-android14_6.1
+
+      - name: Clean git metadata & build timestamped ZIP
         run: |
-          test -s kernel_src/out/arch/arm64/boot/Image
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3_pack
-          rm -rf ak3_pack/.git
-          sed -i 's/^do\.devicecheck=.*/do.devicecheck=0/g' ak3_pack/anykernel.sh
-          sed -i 's/^supported\.versions=.*/supported.versions=/g' ak3_pack/anykernel.sh
-          sed -i 's/^device\.name1=.*/device.name1=e3q/g' ak3_pack/anykernel.sh
-          sed -i 's/^device\.name2=.*/device.name2=SM-S928B/g' ak3_pack/anykernel.sh
-          sed -i 's|^BLOCK=.*|BLOCK=auto;|g' ak3_pack/anykernel.sh
-          sed -i 's|^IS_SLOT_DEVICE=.*|IS_SLOT_DEVICE=0;|g' ak3_pack/anykernel.sh
-          cp kernel_src/out/arch/arm64/boot/Image ak3_pack/Image
-          cd ak3_pack && zip -r9 "$GITHUB_WORKSPACE/AnyKernel3-PixelOS-e3q-KSU-SUSFS.zip" . -x '*.git*'
+          set -ex
+          rm -rf "$GITHUB_WORKSPACE/AnyKernel3/.git"
+          test -s "$GITHUB_WORKSPACE/AnyKernel3/Image"
+          BUILD_STAMP=$(TZ="Asia/Kuwait" date +"%Y%m%d-%H%M")
+          ZIP_OUT="$GITHUB_WORKSPACE/SM-S928B-PixelOS-android14_6.1-KSU-SUSFS-AnyKernel3-${BUILD_STAMP}.zip"
+          (cd "$GITHUB_WORKSPACE/AnyKernel3" && zip -r9 "$ZIP_OUT" .)
+          ls -lh "$ZIP_OUT"
 
-      - name: Upload AnyKernel3 artifact
+      - name: Upload AnyKernel3 Directory Artifact (Repo Convention)
         uses: actions/upload-artifact@v4
         with:
-          name: AnyKernel3-PixelOS-e3q-KSU-SUSFS
-          path: AnyKernel3-PixelOS-e3q-KSU-SUSFS.zip
+          name: SM-S928B-PixelOS-android14_6.1-KSU-SUSFS-AnyKernel3
+          path: AnyKernel3
+          compression-level: 9
+
+      - name: Upload Flashable AnyKernel3 ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: SM-S928B-PixelOS-android14_6.1-KSU-SUSFS-AnyKernel3-ZIP
+          path: SM-S928B-PixelOS-android14_6.1-KSU-SUSFS-AnyKernel3-*.zip
+          compression-level: 9
